@@ -1,0 +1,2 @@
+# Optional: lets the classifier send images to the model. Without it, emails are classified from text only.
+Pillow>=10

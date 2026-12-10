@@ -28,6 +28,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -173,10 +174,9 @@ IMAGE_MIN_PIXELS = int(E("IMAGE_MIN_PIXELS", _IMG_LIMITS[2]))
 IMAGE_ALIGN = max(1, int(E("IMAGE_ALIGN", _IMG_LIMITS[3])))
 IMAGE_MAX_PIXELS = int(E("IMAGE_MAX_PIXELS", "2458624" if BACKEND == "openrouter" else "0"))
 IMAGE_QUALITY = int(E("IMAGE_QUALITY", "80"))  # JPEG quality: smaller upload, same pixel count
-# Two-pass check: classify from text first; add images only if the text answer's top probability is
-# below TEXT_CONFIDENCE. Emails with less than TEXT_MIN_CHARS of visible text (URLs not counted)
-# skip the text pass and go straight to images.
-TEXT_CONFIDENCE = float(E("TEXT_CONFIDENCE", "0.90"))
+# Two-pass check: classify from text first; the text answer is final when it already reaches the
+# THRESHOLD of its leading category (or folder pool). Otherwise images are added. Emails with less
+# than TEXT_MIN_CHARS of visible text (URLs not counted) and no telling signals go straight to images.
 TEXT_MIN_CHARS = int(E("TEXT_MIN_CHARS", "50"))
 # ...and only if the images could change what happens: some category with a RULE (one that would be
 # moved) must have at least this probability from the text. E.g. "order 0.49, advertising 0.05"
@@ -352,6 +352,114 @@ def remote_img_urls(html_src: str) -> list[str]:
     return urls
 
 
+# Email/marketing platforms, matched against X-Mailer, Return-Path, DKIM and Received headers and
+# vendor-specific header names. Their presence suggests bulk mail, not proof of advertising.
+ESP = {
+    "Mailchimp": ("mailchimp", "mcsv.net", "mcdlv.net", "mandrillapp", "x-mc-user"),
+    "Klaviyo": ("klaviyo", "klaviyomail"),
+    "SendGrid": ("sendgrid", "x-sg-eid"),
+    "Braze": ("braze", "appboy"),
+    "Salesforce Marketing Cloud": ("exacttarget", "salesforce", "x-sfmc"),
+    "Mailgun": ("mailgun", "x-mailgun"),
+    "Amazon SES": ("amazonses",),
+    "HubSpot": ("hubspot", "hs-domain"),
+    "Iterable": ("iterable",),
+    "Customer.io": ("customer.io", "customeriomail"),
+    "Brevo": ("sendinblue", "brevo"),
+    "Rule": ("rule.io", "rulemailer"),
+    "Apsis": ("apsis", "anpdm"),
+    "Selligent": ("selligent", "emsecure"),
+    "Emarsys": ("emarsys",),
+    "Campaign Monitor": ("createsend", "cmail"),
+    "Postmark": ("postmark", "pm-bounces"),
+    "SparkPost": ("sparkpost",),
+    "Acoustic": ("silverpop", "acoustic"),
+    "Oracle Responsys": ("responsys", "rsys"),
+}
+CTA = re.compile(r"(?i)\b(shop|buy|order now|deal|sale|offer|discount|% ?off|coupon|save|explore|discover|"
+                 r"view in browser|view online|webversion|unsubscribe|avregistrera|handla|köp|erbjudande|rea)\b")
+
+
+def _domain(addr: str) -> str:
+    m = re.search(r"@([\w.-]+)", addr or "")
+    return m.group(1).lower() if m else ""
+
+
+def signals(msg, html_src: str, plain: str, inline_count: int) -> dict:
+    """Compact hints from headers, links and images. The model weighs them; they are not rules."""
+    out: dict = {}
+    bulk = []
+    if msg["List-Id"]:
+        bulk.append("List-Id")
+    if msg["List-Unsubscribe"]:
+        bulk.append("List-Unsubscribe" + ("+one-click" if msg["List-Unsubscribe-Post"] else ""))
+    if prec := str(msg["Precedence"] or "").strip().lower():
+        bulk.append(f"Precedence:{prec}")
+    for h in ("Feedback-ID", "X-Campaign", "X-CampaignID", "X-Campaign-Id", "X-Mailing-Id"):
+        if msg[h]:
+            bulk.append(h)
+    if bulk:
+        out["bulk_mail_headers"] = bulk
+
+    raw = " ".join(f"{k}: {v}" for k, v in msg.items()
+                   if k.lower() in ("x-mailer", "return-path", "dkim-signature", "received", "message-id")
+                   or k.lower().startswith(("x-mc-", "x-sg-", "x-mailgun", "x-sfmc", "x-ses", "x-hs-"))).lower()
+    names = " ".join(k.lower() for k in msg.keys())
+    platforms = [n for n, keys in ESP.items() if any(k in raw or k in names for k in keys)]
+    if platforms:
+        out["sending_platform"] = platforms[:3]
+    if mailer := dh(msg["X-Mailer"]):
+        out["x_mailer"] = mailer[:60]
+    from_dom, rp_dom = _domain(dh(msg["From"])), _domain(str(msg["Return-Path"] or ""))
+    if rp_dom and from_dom and not (rp_dom.endswith(from_dom) or from_dom.endswith(rp_dom)):
+        out["return_path_domain"] = rp_dom
+
+    if html_src:
+        anchors = re.findall(r"(?is)<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", html_src)
+        hrefs = [html.unescape(h) for h, _ in anchors]
+    else:
+        anchors, hrefs = [], re.findall(r"https?://\S+", plain)
+    if hrefs:
+        out["link_count"] = len(hrefs)
+        utm = {}
+        for h in hrefs:
+            for k, v in re.findall(r"[?&](utm_(?:medium|campaign|source))=([^&#\s]+)", h, re.I):
+                utm.setdefault(k.lower(), set()).add(urllib.parse.unquote_plus(v)[:40])
+        if utm:
+            out["utm"] = {k: sorted(v)[:4] for k, v in sorted(utm.items())}
+        texts = []
+        for _, inner in anchors:
+            t = html.unescape(re.sub(r"<[^>]+>", " ", inner))
+            t = re.sub(r"\s+", " ", t).strip()
+            if t and len(t) <= 40 and CTA.search(t) and t not in texts:
+                texts.append(t)
+        if texts:
+            out["action_links"] = texts[:8]
+
+    if html_src:
+        tags = [t for t in re.findall(r"(?is)<img\b[^>]*>", html_src)
+                if not any(int(v) <= 2 for v in re.findall(r'(?is)\b(?:width|height)\s*=\s*["\']?(\d+)', t))]
+        alts, files = [], []
+        for t in tags:
+            if (m := re.search(r'(?is)\balt\s*=\s*["\']([^"\']*)["\']', t)) and (a := html.unescape(m.group(1)).strip()):
+                if a not in alts:
+                    alts.append(a[:60])
+            if m := re.search(r'(?is)\bsrc\s*=\s*["\']([^"\']+)["\']', t):
+                name = urllib.parse.unquote(m.group(1).split("?")[0].rstrip("/").rsplit("/", 1)[-1])[:50]
+                if name and not name.startswith("cid:") and re.search(r"[a-z]{3}", name.rsplit(".", 1)[0], re.I) and name not in files:
+                    files.append(name)
+        n_img = len(tags) + inline_count
+        if n_img:
+            out["image_count"] = n_img
+            vis = visible_chars(plain, html_src)
+            out["visible_text_chars"] = vis
+        if alts:
+            out["image_alt_text"] = alts[:8]
+        if files:
+            out["image_file_names"] = files[:6]
+    return out
+
+
 class Mail:
     """Parsed email: text state for the model, plus images that are only loaded when needed."""
 
@@ -378,6 +486,8 @@ class Mail:
             "has_list_unsubscribe_header": bool(msg["List-Unsubscribe"]),
             "body_text": text[:BODY_CHARS] or "(no text, content is in the images)",
         }
+        if sig := signals(msg, html_src, plain, len(inline)):
+            self.state["signals"] = sig
 
     @property
     def has_images(self) -> bool:
@@ -399,21 +509,64 @@ class Mail:
         return out
 
 
+def best(probs: dict[str, float]) -> tuple[str, float, str | None]:
+    """(label, probability, rule folder or None). Categories whose rules point to the same folder pool
+    their probabilities, so an email that is half advertising, half newsletter with both -> Ad still
+    moves. The pool must reach the strictest threshold of its categories and beat every category
+    outside it."""
+    groups: dict[str, list[str]] = {}
+    for cat, folder in RULES.items():
+        if cat in probs:
+            groups.setdefault(folder.lower(), []).append(cat)
+    top_cat = max(probs, key=probs.get)
+    label, p, rule = top_cat, probs[top_cat], None
+    best_sum = -1.0
+    for cats in groups.values():
+        total = sum(probs[c] for c in cats)
+        others = max((v for c, v in probs.items() if c not in cats), default=0.0)
+        if total > best_sum and total > others and total >= max(threshold(c) for c in cats):
+            best_sum = total
+            cats = sorted(cats, key=probs.get, reverse=True)
+            label, p, rule = "+".join(c for c in cats if probs[c] >= 0.05) or cats[0], total, RULES[cats[0]]
+    return label, p, rule
+
+
 def outcome(probs: dict[str, float]) -> str | None:
     """Folder the email would go to (before ALLOW_FROM), or None."""
-    category = max(probs, key=probs.get)
-    return RULES.get(category) if probs[category] >= threshold(category) else None
+    return best(probs)[2]
+
+
+def pooled_top(probs: dict[str, float]) -> float:
+    """Highest probability of a single category or of a folder's pooled categories."""
+    pools = {}
+    for cat, folder in RULES.items():
+        pools[folder.lower()] = pools.get(folder.lower(), 0.0) + probs.get(cat, 0.0)
+    return max([*probs.values(), *pools.values()])
+
+
+def conclusive(probs: dict[str, float]) -> bool:
+    """The answer already passes THRESHOLD: it would move the email, or it is confidently a category
+    without a rule (which stays)."""
+    if best(probs)[2]:
+        return True
+    top = max(probs, key=probs.get)
+    return top not in RULES and probs[top] >= threshold(top)
 
 
 def decide(mail: Mail) -> tuple[dict[str, float], str, int]:
     """Text pass, then an image pass only if the text isn't conclusive and the images could lead to a
     move. Returns probs, route, #images."""
     text_probs = None
-    if mail.visible >= TEXT_MIN_CHARS or not mail.has_images:
+    # Image-only emails still get a text pass first when their signals say something (campaign tags,
+    # alt text, bulk headers...): that often decides them without sending any image.
+    sig = mail.state.get("signals", {})
+    telling = any(k in sig for k in ("bulk_mail_headers", "sending_platform", "utm", "action_links",
+                                      "image_alt_text", "image_file_names"))
+    if mail.visible >= TEXT_MIN_CHARS or not mail.has_images or telling:
         text_probs = classify(mail.state, [])
-        top = max(text_probs.values())
-        rule_p = max((text_probs.get(c, 0.0) for c in RULES), default=0.0)
-        if top >= TEXT_CONFIDENCE or not mail.has_images or rule_p < IMAGE_IF_RULE_P:
+        rule_p = max((sum(text_probs.get(c, 0.0) for c, f in RULES.items() if f.lower() == folder.lower())
+                      for folder in RULES.values()), default=0.0)
+        if conclusive(text_probs) or not mail.has_images or rule_p < IMAGE_IF_RULE_P:
             return text_probs, "text", 0
     images = mail.images()
     if not images:  # all images broken/unreachable
@@ -426,7 +579,7 @@ def decide(mail: Mail) -> tuple[dict[str, float], str, int]:
     if text_probs:
         STATS["image_passes"] += 1
         STATS["image_changed"] += outcome(probs) != outcome(text_probs)
-    route = f"text({max(text_probs.values()):.2f})+img" if text_probs else "img"
+    route = f"text({pooled_top(text_probs):.2f})+img" if text_probs else "img"
     return probs, route, len(images)
 
 
@@ -456,6 +609,8 @@ def clean(value):
         return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", value)
     if isinstance(value, dict):
         return {k: clean(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [clean(v) for v in value]
     return value
 
 
@@ -590,16 +745,16 @@ def process_mailbox(imap: imaplib.IMAP4_SSL, mailbox: str) -> bool:
             error(f"classifier error, stopping: {e}")
             ok = False
             break
-        category = max(probs, key=probs.get)
-        p = probs[category]
+        category, p, rule = best(probs)
         allowed = any(a in s["from"].lower() for a in ALLOW_FROM)
-        rule = RULES.get(category) if p >= threshold(category) and not allowed else None
+        if allowed:
+            rule = None
         target = resolve(rule) if rule else None
         action = (rule.lower() if rule.lower() in SPECIAL else f"-> {target}") if target else "keep"
         print(f"{sent} [{mailbox}] UID {uid.decode()} {category}={p:.2f} via={route} img={n_img} {action} | "
               f"{s['from'][:40]} | {s['subject'][:70]}", flush=True)
         if target and not DRY_RUN:
-            move(imap, uid, target, category in MARK_READ)
+            move(imap, uid, target, bool(set(category.split("+")) & MARK_READ))
             moved += 1
         record({"date": sent, "mailbox": mailbox, "uid": int(uid), "from": s["from"], "subject": s["subject"],
                 "category": category, "p": round(p, 4), "via": route, "images": n_img,

@@ -74,7 +74,8 @@ API_KEY=sk-or-...
 
 The default is TypeSafe's Jev through OpenRouter's Decisions API. It reads text and images.
 
-- **Privacy:** sender, recipient, subject, up to `BODY_CHARS` of body text, and selected images are
+- **Privacy:** sender, recipient, subject, up to `BODY_CHARS` of body text, text hints
+  (mail headers, link campaign tags and texts, image alt text and file names), and selected images are
   sent to OpenRouter and the model provider. Use oMLX for sensitive mail.
 - **Cost:** billed per input token. Text-only email is roughly 300–600 tokens.
 - **Errors:** 401/402/403/404/408/429 stop the run; other 4xx responses skip that email.
@@ -107,6 +108,11 @@ MARK_READ=advertising,newsletter
   `TRASH_FOLDER` or `SPAM_FOLDER` if auto-detection fails.
 - `CATEGORY_<NAME>` adds a category. `CATEGORY_ADVERTISING` and `CATEGORY_OTHER` reword the built-ins.
 - `THRESHOLD_<NAME>` overrides the global threshold for one category.
+- Categories whose rules point to the same folder pool their probabilities. With
+  `RULES=advertising=Ad,newsletter=Ad`, an email scored advertising 0.46 and newsletter 0.44 counts as
+  0.90 for `Ad` and is moved (shown as `advertising+newsletter=0.90`). The pool must reach the highest
+  threshold among its categories and beat every category outside it. Categories that go to different
+  folders don't pool, because an email can only go to one place.
 
 ## What gets scanned
 
@@ -125,14 +131,14 @@ or a specific label instead.
 
 Classification is a two-pass decision:
 
-1. **Text pass.** Classify from sender, subject and body text. If the top probability is at least
-   `TEXT_CONFIDENCE` (default `0.90`), that answer is final.
+1. **Text pass.** Classify from sender, subject, body text and hints. If the answer already reaches
+   `THRESHOLD` (or `THRESHOLD_<NAME>`) for its leading category or folder pool, that answer is final:
+   the email is moved, or confidently belongs to a category without a rule and stays.
 2. **Image pass.** Otherwise, if the email has images and a category with a rule is still plausible
    (`IMAGE_IF_RULE_P`, default `0.25`), classify again with up to `MAX_IMAGES` images.
-3. **Move check.** Move only if the final top probability is at least the category's threshold
-   (`THRESHOLD`, default `0.80`).
+3. **Move check.** Move only if the final answer reaches the threshold (`THRESHOLD`, default `0.80`).
 
-Keep `TEXT_CONFIDENCE` at or above `THRESHOLD`. Embedded images are used first; linked images are
+So `THRESHOLD` decides both whether images are needed and whether the email moves. Embedded images are used first; linked images are
 downloaded only during the image pass. Set `REMOTE_IMAGES=0` to disable that.
 
 ## Scheduling
@@ -209,6 +215,8 @@ taken literally, which is useful for passwords containing `$`.
 The older `OMLX_URL`, `OMLX_MODEL`, `OMLX_API_KEY` and `OMLX_TIMEOUT` names still work with
 `BACKEND=omlx`.
 
+Besides subject and body, each email also carries compact hints as text: bulk-mail headers (`List-Id`, `Precedence`, `Feedback-ID`, one-click unsubscribe), sending platform (Mailchimp, Klaviyo, SendGrid, …), `utm_*` campaign tags, call-to-action link texts ("Shop now", "View in browser"), image count, alt text and file names. About 50–150 extra tokens per email, much cheaper than an image; the model weighs them, they are not rules. Image-only emails that carry such hints get a text pass before any image is sent.
+
 <details>
 <summary><strong>Image and two-pass settings</strong></summary>
 
@@ -216,8 +224,7 @@ The older `OMLX_URL`, `OMLX_MODEL`, `OMLX_API_KEY` and `OMLX_TIMEOUT` names stil
 |---|---|---|
 | `MAX_IMAGES` | `3` | Images per email; `0` = text only |
 | `IMAGE_PX` | `1024` | Target long edge after resizing |
-| `TEXT_CONFIDENCE` | `0.90` | Text-only probability high enough to skip images |
-| `TEXT_MIN_CHARS` | `50` | Below this much visible text, go straight to images |
+| `TEXT_MIN_CHARS` | `50` | Below this much visible text and no telling signals, go straight to images |
 | `IMAGE_IF_RULE_P` | `0.25` | Minimum rule-category probability before trying images |
 | `REMOTE_IMAGES` | `1` | `0` never downloads linked images |
 | `IMAGE_MAX_ASPECT` / `IMAGE_MIN_PX` | `20` / `64` | Skip banners, spacers and icons |
